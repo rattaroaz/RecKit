@@ -134,15 +134,6 @@ fn probe_nvenc_uncached(ffmpeg: &Path, available: &[String]) -> NvencSupport {
     }
 }
 
-pub fn probe_nvenc(ffmpeg: &Path, available: &[String]) -> NvencSupport {
-    let caps = encoder_capabilities(ffmpeg);
-    if caps.available == available {
-        caps.nvenc
-    } else {
-        probe_nvenc_uncached(ffmpeg, available)
-    }
-}
-
 fn nvenc_smoke_test(ffmpeg: &Path, encoder: &str) -> bool {
     let source = nvenc_probe_source();
     let mut cmd = ProcessCommand::new(ffmpeg);
