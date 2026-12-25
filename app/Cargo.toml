@@ -1,8 +1,9 @@
 [package]
 name = "reckit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "RecKit Windows screen recorder (Rust)"
+build = "build.rs"
 
 [[bin]]
 name = "RecKit"
@@ -11,6 +12,12 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.33"
 egui = "0.33"
+jpeg-encoder = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+rfd = "0.15"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -28,9 +35,15 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-jpeg-encoder = "0.6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
-rfd = "0.15"
+
+[build-dependencies]
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
+opt-level = 2
+
+# `cargo test` / debug builds otherwise compile pixel loops unoptimized, which
+# made the 640x480 keying guard flake on GitHub's windows-latest runner.
+[profile.dev.package.reckit]
 opt-level = 2

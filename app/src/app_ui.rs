@@ -8,6 +8,7 @@ use egui::{CentralPanel, ComboBox, SidePanel, Slider, TopBottomPanel};
 use crate::area_overlay::{self, AreaOverlayHandle};
 use crate::camera::{self, CameraPreviewHandle};
 use crate::capture::{self, CaptureTarget, MonitorInfo, WindowInfo};
+use crate::encode;
 use crate::recorder::{self, Command, Event, RecorderHandle, RecorderState};
 use crate::settings::{
     clamp_area_rect, AudioCodec, CameraCorner, CAMERA_VIEW_MIN, CaptureMode, Container, MagnifierShape, Settings,
@@ -79,6 +80,7 @@ pub struct RecKitApp {
     cameras: Vec<String>,
     ffmpeg_path: Option<PathBuf>,
     ffmpeg_encoders: Vec<String>,
+    encoder_label: String,
 
     area_overlay: AreaOverlayHandle,
     area_overlay_ver: u64,
@@ -114,6 +116,7 @@ impl RecKitApp {
         let cameras = recorder::enumerate_cameras();
         let ffmpeg_path = recorder::find_ffmpeg();
         let ffmpeg_encoders = recorder::probe_ffmpeg_encoders();
+        let encoder_choice = encode::resolve_runtime_encoder(&settings);
 
         if settings.audio_device.is_empty() {
             if let Some(first) = audio_devices.first() {
@@ -149,6 +152,7 @@ impl RecKitApp {
         } else {
             log.push("Global hotkeys unavailable (already claimed by another app).".to_string());
         }
+        log.push(format!("Active encoder: {}", encoder_choice.label));
 
         Self {
             settings,
@@ -160,6 +164,7 @@ impl RecKitApp {
             cameras,
             ffmpeg_path,
             ffmpeg_encoders,
+            encoder_label: encoder_choice.label,
             area_overlay,
             area_overlay_ver: 0,
             draw_region_rx: None,
@@ -744,7 +749,7 @@ impl RecKitApp {
                 let p = e.path();
                 if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                     let ext = ext.to_ascii_lowercase();
-                    if matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi") {
+                    if matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "gif") {
                         let meta = e.metadata().ok();
                         let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                         let modified_secs = meta
@@ -878,7 +883,7 @@ impl eframe::App for RecKitApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.heading(RichText::new("RecKit").color(ACCENT));
-                ui.label(RichText::new("Rust v0.2.0").weak().small());
+                ui.label(RichText::new("Rust v0.3.0").weak().small());
                 ui.separator();
                 for t in Tab::all() {
                     let selected = self.tab == t;
@@ -1338,7 +1343,11 @@ impl RecKitApp {
             self.dirty = true;
         }
 
-        if self.settings.video_codec == VideoCodec::X264 {
+        ui.label(format!("Active encoder: {}", self.encoder_label));
+
+        if matches!(self.settings.video_codec, VideoCodec::X264 | VideoCodec::Hevc)
+            && self.settings.container != Container::Gif
+        {
             let prev_preset = self.settings.x264_preset.clone();
             ComboBox::from_label("x264 preset")
                 .selected_text(&self.settings.x264_preset)
@@ -1360,7 +1369,7 @@ impl RecKitApp {
         }
 
         ui.separator();
-        ui.label(RichText::new("All transcoded videos enforce standard yuv420p (tv color range) + faststart for universal Windows Media Player & browser playback.").weak().small());
+        ui.label(RichText::new("Frames are encoded live through the bundled FFmpeg. GIF export uses a two-pass palettegen/paletteuse pipeline. NVENC is used when an NVIDIA GPU is available, otherwise RecKit falls back to CPU encoding.").weak().small());
     }
 
     fn camera_page(&mut self, ui: &mut egui::Ui) {
@@ -1801,7 +1810,7 @@ impl RecKitApp {
             if ui.button("Open Any File...").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .set_directory(&self.settings.video_folder)
-                    .add_filter("Video", &["mp4", "mkv", "webm", "mov", "avi"])
+                    .add_filter("Video", &["mp4", "mkv", "webm", "mov", "avi", "gif"])
                     .pick_file()
                 {
                     self.open_file(&p);
@@ -1878,6 +1887,7 @@ impl RecKitApp {
                 self.ffmpeg_encoders.join(", ")
             }
         ));
+        ui.label(format!("Active encoder: {}", self.encoder_label));
         ui.label(format!("Monitors ({}):", self.monitors.len()));
         for m in &self.monitors {
             ui.label(format!("  • {}", monitor_label(m)));

@@ -9,6 +9,8 @@ mod area_overlay;
 mod visual_aids;
 mod camera;
 mod bg_key;
+mod ffmpeg;
+mod encode;
 mod recorder;
 mod app_ui;
 
@@ -17,7 +19,7 @@ use crate::capture::CaptureTarget;
 use crate::settings::SnapshotFormat;
 
 fn print_help() {
-    println!("RecKit v0.2.0 usage:");
+    println!("RecKit v0.3.0 usage:");
     println!("  RecKit            Launch GUI");
     println!("  RecKit --help     Print this help");
     println!("  RecKit --selftest Capture primary screen, write MJPEG AVI + PNG snapshot to temp dir");
@@ -81,6 +83,7 @@ fn main() {
     }
 
     settings::migrate_legacy_settings_dir();
+    let _ = ffmpeg::ensure_ffmpeg();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 660.0]),
         ..Default::default()

@@ -356,7 +356,7 @@ pub fn capture(target: &CaptureTarget, draw_cursor: bool) -> Result<Frame, Captu
         let (w, h) = match target {
             CaptureTarget::Fullscreen(_) => (640, 360),
             CaptureTarget::Window(_) => (640, 360),
-            CaptureTarget::Area { w, h, .. } => (w.max(1) as u32, h.max(1) as u32),
+            CaptureTarget::Area { w, h, .. } => ((*w).max(1) as u32, (*h).max(1) as u32),
         };
         let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
         for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
