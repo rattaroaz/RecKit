@@ -152,7 +152,9 @@ impl RecKitApp {
         } else {
             log.push("Global hotkeys unavailable (already claimed by another app).".to_string());
         }
+        let probed = capture::probe_capture_backend(settings.capture_mode == CaptureMode::Window);
         log.push(format!("Active encoder: {}", encoder_choice.label));
+        log.push(format!("Capture backend: {}", probed.display_label()));
 
         Self {
             settings,
@@ -1275,7 +1277,7 @@ impl RecKitApp {
         if ui.checkbox(&mut self.settings.system_sound, "System sound (WASAPI Loopback — desktop audio)").changed() {
             self.dirty = true;
         }
-        if ui.checkbox(&mut self.settings.microphone, "Microphone (DirectShow)").changed() {
+        if ui.checkbox(&mut self.settings.microphone, "Microphone (WASAPI)").changed() {
             self.dirty = true;
         }
         if self.settings.microphone {
@@ -1341,7 +1343,10 @@ impl RecKitApp {
         }
 
         if self.settings.container == Container::Gif {
-            ui.label(RichText::new("GIF export uses a two-pass palette; video codec and CRF do not apply.").weak().small());
+            ui.label(
+                RichText::new("GIF export uses a two-pass palette; video codec and CRF do not apply.")
+                    .color(Color32::from_rgb(0xD0, 0xD4, 0xDC)),
+            );
         } else {
             let prev_vcodec = self.settings.video_codec;
             ComboBox::from_label("Video codec")
@@ -1951,7 +1956,13 @@ impl RecKitApp {
                 self.refresh_windows();
                 self.refresh_devices();
                 self.refresh_encoder_label();
-                self.log_line("Hardware diagnostics refreshed.");
+                let probed = capture::probe_capture_backend(
+                    self.settings.capture_mode == crate::settings::CaptureMode::Window,
+                );
+                self.log_line(format!(
+                    "Hardware diagnostics refreshed. Capture backend: {}",
+                    probed.display_label()
+                ));
             }
             if ui.button("Clear Log").clicked() {
                 self.log.clear();

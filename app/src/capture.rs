@@ -344,9 +344,71 @@ pub fn resolve_target_rect(target: &CaptureTarget) -> Result<(i32, i32, i32, i32
     }
 }
 
-/// Last backend used by [`capture`] / [`CaptureSession`].
+static SHARED_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn publish_backend(backend: crate::capture_backend::CaptureBackend) {
+    SHARED_BACKEND.store(backend.code(), std::sync::atomic::Ordering::SeqCst);
+}
+
+fn shared_backend() -> crate::capture_backend::CaptureBackend {
+    crate::capture_backend::CaptureBackend::from_code(
+        SHARED_BACKEND.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// Last backend probed or activated by any capture thread.
 pub fn active_backend_label() -> String {
-    CaptureSession::thread_backend_label()
+    let backend = shared_backend();
+    if backend == crate::capture_backend::CaptureBackend::Software && cfg!(windows) {
+        crate::capture_backend::CaptureBackend::Gdi.display_label().to_string()
+    } else {
+        backend.display_label().to_string()
+    }
+}
+
+/// Probe hardware capture availability without copying screen pixels.
+pub fn probe_capture_backend(window_mode: bool) -> crate::capture_backend::CaptureBackend {
+    #[cfg(windows)]
+    {
+        let backend = probe_windows_backend(window_mode);
+        publish_backend(backend);
+        backend
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_mode;
+        publish_backend(crate::capture_backend::CaptureBackend::Software);
+        crate::capture_backend::CaptureBackend::Software
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_backend(window_mode: bool) -> crate::capture_backend::CaptureBackend {
+    use crate::capture_backend::{select_backend, BackendCaps, CaptureBackend};
+
+    let dxgi = enumerate_monitors().first().is_some_and(|m| {
+        crate::dxgi_capture::DxgiDuplicator::open_for_monitor(m.x, m.y, m.width, m.height).is_ok()
+    });
+    let wgc = crate::wgc_capture::wgc_available();
+    let selected = select_backend(
+        BackendCaps {
+            dxgi,
+            wgc,
+            headless: false,
+        },
+        window_mode,
+    );
+    if selected == CaptureBackend::Dxgi && !dxgi {
+        CaptureBackend::Gdi
+    } else if selected == CaptureBackend::Wgc && !wgc {
+        if dxgi {
+            CaptureBackend::Dxgi
+        } else {
+            CaptureBackend::Gdi
+        }
+    } else {
+        selected
+    }
 }
 
 /// Capture a frame according to `target`. `draw_cursor` draws the mouse cursor
@@ -364,6 +426,9 @@ pub fn capture(target: &CaptureTarget, draw_cursor: bool) -> Result<Frame, Captu
 thread_local! {
     static THREAD_SESSION: std::cell::RefCell<Option<CaptureSession>> = const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(test)]
+static BACKEND_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Reusable capture session so DXGI/WGC devices stay alive across frames.
 pub struct CaptureSession {
@@ -398,22 +463,12 @@ impl CaptureSession {
     }
 
     pub fn backend_label(&self) -> &'static str {
-        self.backend.as_str()
+        self.backend.display_label()
     }
 
-    fn thread_backend_label() -> String {
-        THREAD_SESSION.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|s| s.backend_label().to_string())
-                .unwrap_or_else(|| {
-                    if cfg!(windows) {
-                        "GDI fallback".to_string()
-                    } else {
-                        "software".to_string()
-                    }
-                })
-        })
+    fn set_backend(&mut self, backend: crate::capture_backend::CaptureBackend) {
+        self.backend = backend;
+        publish_backend(backend);
     }
 
     pub fn capture(&mut self, target: &CaptureTarget, draw_cursor: bool) -> Result<Frame, CaptureError> {
@@ -423,7 +478,7 @@ impl CaptureSession {
         }
         #[cfg(not(windows))]
         {
-            self.backend = crate::capture_backend::CaptureBackend::Software;
+            self.set_backend(crate::capture_backend::CaptureBackend::Software);
             let _ = draw_cursor;
             software_frame(target)
         }
@@ -460,7 +515,7 @@ impl CaptureSession {
                             if let Some(session) = self.wgc.as_mut() {
                                 match session.capture(std::time::Duration::from_millis(40)) {
                                     Ok(mut frame) => {
-                                        self.backend = CaptureBackend::Wgc;
+                                        self.set_backend(CaptureBackend::Wgc);
                                         if draw_cursor {
                                             if let Some((x, y, _, _)) = window_rect(hwnd) {
                                                 overlay_cursor(&mut frame, x, y);
@@ -477,17 +532,17 @@ impl CaptureSession {
                         }
                     }
                 }
-                self.backend = crate::capture_backend::fallback_after_failure(
+                self.set_backend(crate::capture_backend::fallback_after_failure(
                     CaptureBackend::Wgc,
                     crate::capture_backend::HardwareFailure::Unavailable,
-                );
+                ));
                 capture_gdi_window(hwnd, draw_cursor)
             }
             CaptureTarget::Fullscreen(_) | CaptureTarget::Area { .. } => {
                 let (sx, sy, sw, sh) = resolve_target_rect(target)?;
                 let area = RectI { x: sx, y: sy, w: sw, h: sh };
                 if matches!(target, CaptureTarget::Area { .. }) && area_spans_monitors(area, &monitor_rects) {
-                    self.backend = CaptureBackend::Gdi;
+                    self.set_backend(CaptureBackend::Gdi);
                     let mut frame = capture_gdi(target, draw_cursor)?;
                     let _ = &mut frame;
                     return Ok(frame);
@@ -525,7 +580,7 @@ impl CaptureSession {
                                             .unwrap_or(full)
                                         };
                                         let mut frame = cropped;
-                                        self.backend = CaptureBackend::Dxgi;
+                                        self.set_backend(CaptureBackend::Dxgi);
                                         if draw_cursor {
                                             overlay_cursor(&mut frame, sx, sy);
                                         }
@@ -541,7 +596,7 @@ impl CaptureSession {
                                                         &full, mon.x, mon.y, sx, sy, sw, sh,
                                                     )
                                                     .unwrap_or(full);
-                                                    self.backend = CaptureBackend::Dxgi;
+                                                    self.set_backend(CaptureBackend::Dxgi);
                                                     if draw_cursor {
                                                         overlay_cursor(&mut frame, sx, sy);
                                                     }
@@ -563,10 +618,10 @@ impl CaptureSession {
                         }
                     }
                 }
-                self.backend = crate::capture_backend::fallback_after_failure(
+                self.set_backend(crate::capture_backend::fallback_after_failure(
                     CaptureBackend::Dxgi,
                     crate::capture_backend::HardwareFailure::AccessLost,
-                );
+                ));
                 capture_gdi(target, draw_cursor)
             }
         }
@@ -919,6 +974,7 @@ mod tests {
 
     #[test]
     fn capture_session_reports_backend_and_gdi_fallback_on_headless() {
+        let _guard = BACKEND_TEST_LOCK.lock().unwrap();
         let mut session = CaptureSession::new();
         let frame = session
             .capture(&CaptureTarget::Area { x: 0, y: 0, w: 32, h: 16 }, false)
@@ -927,10 +983,33 @@ mod tests {
         assert_eq!(frame.height, 16);
         let label = session.backend_label();
         assert!(
-            label == "DXGI" || label == "WGC" || label == "GDI fallback" || label == "software",
+            label == "DXGI Desktop Duplication"
+                || label == "Windows Graphics Capture (WGC)"
+                || label == "GDI fallback"
+                || label == "software",
             "unexpected backend {label}"
         );
         #[cfg(not(windows))]
         assert_eq!(session.backend_label(), "software");
+        assert_eq!(active_backend_label(), label);
+    }
+
+    #[test]
+    fn capture_backend_report_is_visible_across_threads() {
+        let _guard = BACKEND_TEST_LOCK.lock().unwrap();
+        publish_backend(crate::capture_backend::CaptureBackend::Gdi);
+        assert_eq!(active_backend_label(), "GDI fallback");
+        let worker = std::thread::spawn(|| {
+            publish_backend(crate::capture_backend::CaptureBackend::Dxgi);
+        });
+        worker.join().expect("worker");
+        assert_eq!(active_backend_label(), "DXGI Desktop Duplication");
+        let worker = std::thread::spawn(|| {
+            publish_backend(crate::capture_backend::CaptureBackend::Wgc);
+        });
+        worker.join().expect("worker");
+        assert_eq!(active_backend_label(), "Windows Graphics Capture (WGC)");
+        let probed = probe_capture_backend(false);
+        assert_eq!(active_backend_label(), probed.display_label());
     }
 }

@@ -14,12 +14,31 @@ pub enum CaptureBackend {
 }
 
 impl CaptureBackend {
-    pub fn as_str(self) -> &'static str {
+    /// Human-readable label for the Log tab and recording diagnostics.
+    pub fn display_label(self) -> &'static str {
         match self {
-            CaptureBackend::Dxgi => "DXGI",
-            CaptureBackend::Wgc => "WGC",
+            CaptureBackend::Dxgi => "DXGI Desktop Duplication",
+            CaptureBackend::Wgc => "Windows Graphics Capture (WGC)",
             CaptureBackend::Gdi => "GDI fallback",
             CaptureBackend::Software => "software",
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => CaptureBackend::Dxgi,
+            2 => CaptureBackend::Wgc,
+            3 => CaptureBackend::Gdi,
+            _ => CaptureBackend::Software,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            CaptureBackend::Software => 0,
+            CaptureBackend::Dxgi => 1,
+            CaptureBackend::Wgc => 2,
+            CaptureBackend::Gdi => 3,
         }
     }
 }
@@ -192,6 +211,10 @@ mod tests {
 
         let none = BackendCaps { dxgi: false, wgc: false, headless: false };
         assert_eq!(select_backend(none, false), CaptureBackend::Gdi);
+        assert_eq!(CaptureBackend::Dxgi.display_label(), "DXGI Desktop Duplication");
+        assert_eq!(CaptureBackend::Wgc.display_label(), "Windows Graphics Capture (WGC)");
+        assert_eq!(CaptureBackend::from_code(CaptureBackend::Dxgi.code()), CaptureBackend::Dxgi);
+        assert_eq!(CaptureBackend::Gdi.display_label(), "GDI fallback");
     }
 
     #[test]
