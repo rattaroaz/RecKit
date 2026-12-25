@@ -1,0 +1,22 @@
+﻿name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app -> target"
+      - name: Run tests
+        working-directory: app
+        run: cargo test
+      - name: Build release
+        working-directory: app
+        run: cargo build --release

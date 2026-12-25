@@ -1,0 +1,34 @@
+# Rust build artifacts (keep Cargo.lock tracked)
+target/
+**/target/
+*.pdb
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Media / recordings
+*.avi
+*.mp4
+*.mkv
+*.webm
+*.gif
+*.wav
+
+# OS metadata
+Thumbs.db
+.DS_Store
+
+# Local workspace / scratch / backup artifacts
+/capture/
+/inbox/
+/investigation.cany/
+/perf-bg-20261220/
+/build-activity.log
+/craft.json
+/feed.json
+/transcript.json
+/usage.json
+/app/src-backup-before-reckit-shapes/
+/app/src-backup-before-reckit-shapes-Cargo.toml
+/app/app/
