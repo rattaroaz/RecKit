@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app -> target"
+
+      - name: Verify tag matches app/Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) {
+            throw "Release tag '$tag' must start with 'v'."
+          }
+          $tagVersion = $tag.Substring(1)
+          $cargoToml = Get-Content -Path "app/Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read package version from app/Cargo.toml."
+          }
+          $crateVersion = $Matches[1]
+          if ($tagVersion -ne $crateVersion) {
+            throw "Tag version '$tagVersion' does not match app/Cargo.toml version '$crateVersion'."
+          }
+          Write-Host "Tag $tag matches crate version $crateVersion."
+
+      - name: Require FFmpeg fetch for release embed
+        shell: pwsh
+        run: |
+          if ($env:RECKIT_SKIP_FFMPEG_FETCH -eq "1") {
+            throw "RECKIT_SKIP_FFMPEG_FETCH=1 would skip the pinned FFmpeg download; release builds must embed FFmpeg."
+          }
+          Write-Host "FFmpeg fetch is enabled; Windows release builds embed the pinned ffmpeg.exe."
+
+      - name: Run tests
+        working-directory: app
+        run: cargo test
+
+      - name: Build release
+        working-directory: app
+        run: cargo build --release
+
+      - name: Stage RecKit.exe
+        shell: pwsh
+        run: |
+          $src = "app/target/release/RecKit.exe"
+          if (-not (Test-Path -LiteralPath $src)) {
+            throw "Release binary not found at $src."
+          }
+          $size = (Get-Item -LiteralPath $src).Length
+          if ($size -le 0) {
+            throw "Release binary at $src is empty."
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item -LiteralPath $src -Destination "dist/RecKit.exe" -Force
+          Write-Host "Staged dist/RecKit.exe ($size bytes)."
+
+      - name: Verify embedded FFmpeg payload
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
+
+          build_rs = Path("app/build.rs").read_text(encoding="utf-8")
+          match = re.search(r'FFMPEG_EXE_SHA256:\s*&str\s*=\s*"([0-9a-fA-F]{64})"', build_rs)
+          if not match:
+              sys.exit("Could not read FFMPEG_EXE_SHA256 pin from app/build.rs")
+          expected = match.group(1).lower()
+
+          reckit_path = Path("dist/RecKit.exe")
+          if not reckit_path.is_file():
+              sys.exit("dist/RecKit.exe is missing")
+          reckit = reckit_path.read_bytes()
+          if not reckit:
+              sys.exit("dist/RecKit.exe is empty")
+
+          candidates = list(Path("app/target/release/build").glob("reckit-*/out/ffmpeg.exe"))
+          candidates.append(Path("app/ffmpeg-cache/ffmpeg.exe"))
+
+          ffmpeg = None
+          ffmpeg_src = None
+          for candidate in candidates:
+              if not candidate.is_file() or candidate.stat().st_size <= 0:
+                  continue
+              payload = candidate.read_bytes()
+              digest = hashlib.sha256(payload).hexdigest()
+              if digest == expected:
+                  ffmpeg = payload
+                  ffmpeg_src = candidate
+                  break
+
+          if ffmpeg is None:
+              sys.exit(
+                  "Pinned ffmpeg.exe was not found after the release build. "
+                  "Windows release builds must download and embed the SHA-256-pinned binary."
+              )
+
+          if len(reckit) <= len(ffmpeg):
+              sys.exit(
+                  f"RecKit.exe ({len(reckit)} bytes) is not larger than embedded ffmpeg.exe "
+                  f"({len(ffmpeg)} bytes); refusing to ship a binary without FFmpeg."
+              )
+
+          if ffmpeg not in reckit:
+              sys.exit(
+                  "RecKit.exe does not contain the pinned ffmpeg.exe payload. "
+                  "Release builds embed FFmpeg via include_bytes!; refusing to ship without it."
+              )
+
+          print(f"Verified embedded FFmpeg from {ffmpeg_src}")
+          print(f"ffmpeg.exe size: {len(ffmpeg)} bytes")
+          print(f"ffmpeg.exe SHA-256: {expected}")
+          print(f"RecKit.exe size: {len(reckit)} bytes")
+          PY
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/RecKit.exe").Hash.ToLowerInvariant()
+          $line = "$hash  RecKit.exe`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), $line)
+          Write-Host "SHA256SUMS.txt:"
+          Get-Content -Path "dist/SHA256SUMS.txt"
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RecKit-windows
+          path: |
+            dist/RecKit.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/RecKit.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
