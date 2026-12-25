@@ -991,6 +991,17 @@ impl BackgroundKeyer {
         smoothing: u32,
     ) -> &[u8] {
         let n = w * h;
+        if model.width as usize != w
+            || model.height as usize != h
+            || frame_bgr.len() < n * 3
+            || model.mean.len() < n * 3
+        {
+            self.matte.clear();
+            self.matte.resize(n, 1.0);
+            self.current.clear();
+            self.current.resize(n, 255);
+            return &self.current;
+        }
         let gain = estimate_global_gain(frame_bgr, model);
         self.last_gain = gain;
         planes_from_bgr(frame_bgr, n, &mut self.live_ycc);
@@ -1577,6 +1588,36 @@ mod tests {
         // Unoptimized opt-level=0 builds keep a coarse sanity cap only.
         let limit = if cfg!(reckit_optimized) { 33.3 } else { 400.0 };
         assert!(ms < limit, "keying too slow: {ms:.2} ms/frame");
+    }
+
+    #[test]
+    fn bg_key_resolution_mismatch_does_not_panic_and_stays_fast() {
+        let model = BackgroundModel::from_mean(640, 480, vec![10u8; 640 * 480 * 3]);
+        let frame = vec![20u8; 320 * 240 * 3];
+        let mut k = BackgroundKeyer::new();
+        let t0 = std::time::Instant::now();
+        let alpha = k.process(&frame, &model, 320, 240, 30, 50);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(alpha.len(), 320 * 240);
+        assert!(alpha.iter().all(|&a| a == 255));
+        assert!(ms < 50.0, "mismatch path too slow: {ms:.2} ms");
+
+        // Matching 320x240 keying remains real-time.
+        let bg = vec![8u8; 320 * 240 * 3];
+        let mut live = bg.clone();
+        for px in live.chunks_exact_mut(3).take(2000) {
+            px.copy_from_slice(&[40, 60, 190]);
+        }
+        let model_ok = BackgroundModel::from_mean(320, 240, bg);
+        k.reset();
+        for _ in 0..3 {
+            k.process(&live, &model_ok, 320, 240, 30, 50);
+        }
+        let t1 = std::time::Instant::now();
+        k.process(&live, &model_ok, 320, 240, 30, 50);
+        let ms_ok = t1.elapsed().as_secs_f64() * 1000.0;
+        let limit = if cfg!(reckit_optimized) { 33.3 } else { 400.0 };
+        assert!(ms_ok < limit, "320x240 keying too slow: {ms_ok:.2} ms/frame");
     }
 }
 
