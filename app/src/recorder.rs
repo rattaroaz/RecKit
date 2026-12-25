@@ -15,8 +15,8 @@ use crate::avi::AviWriter;
 use crate::camera::enumerate_video_devices;
 use crate::capture::{capture, resolve_target_rect, CaptureTarget};
 use crate::encode::{
-    cpu_fallback_encoder, gif_palettegen_args, gif_paletteuse_args, hide_console, mux_audio_args,
-    probe_encoder_names, resolve_runtime_encoder, run_ffmpeg, LiveEncoder,
+    cpu_fallback_encoder, encoder_capabilities, gif_palettegen_args, gif_paletteuse_args, hide_console,
+    mux_audio_args, resolve_runtime_encoder, resolve_runtime_encoder_for_size, run_ffmpeg, LiveEncoder,
 };
 pub use crate::ffmpeg::find_ffmpeg;
 use crate::settings::{
@@ -65,7 +65,7 @@ pub fn probe_ffmpeg_encoders() -> Vec<String> {
     let Some(ffmpeg) = find_ffmpeg() else {
         return Vec::new();
     };
-    probe_encoder_names(&ffmpeg)
+    encoder_capabilities(&ffmpeg).available
 }
 
 pub fn enumerate_audio_devices() -> Vec<String> {
@@ -350,8 +350,12 @@ fn recorder_loop(
                     if settings.showclick_on {
                         click_tracker = Some(ClickTracker::start());
                     }
-                    let choice = resolve_runtime_encoder(&settings);
-                    let _ = evt_tx.send(Event::Message(format!("Encoder: {}", choice.label)));
+                    if settings.container == Container::Avi {
+                        let _ = evt_tx.send(Event::Message("Encoder: MJPEG AVI".to_string()));
+                    } else {
+                        let choice = resolve_runtime_encoder(&settings);
+                        let _ = evt_tx.send(Event::Message(format!("Encoder: {}", choice.label)));
+                    }
                     let _ = evt_tx.send(Event::State(RecorderState::Recording));
                     active = true;
                     paused = false;
@@ -406,6 +410,27 @@ fn recorder_loop(
                         let final_elapsed = start_time
                             .map(|s| s.elapsed().saturating_sub(total_paused))
                             .unwrap_or(Duration::ZERO);
+                        if frame_count == 0 {
+                            if let Some((t, rx, ry)) = target.as_ref() {
+                                if capture_and_store_frame(
+                                    &settings,
+                                    t,
+                                    *rx,
+                                    *ry,
+                                    click_tracker.as_ref(),
+                                    &mut writer,
+                                    &mut live,
+                                    avi_path.as_ref(),
+                                    video_tmp.as_ref(),
+                                    fps,
+                                    &mut frame_size,
+                                    &mut frame_count,
+                                    &evt_tx,
+                                ) {
+                                    let _ = evt_tx.send(Event::FrameCount(frame_count));
+                                }
+                            }
+                        }
                         drop(click_tracker.take());
                         let mut audio_wavs = Vec::new();
                         if let Some(p) = sys_cap.take().and_then(|c| c.stop()) {
@@ -474,56 +499,22 @@ fn recorder_loop(
 
             let frame_start = Instant::now();
             if let Some((t, rx, ry)) = target.as_ref() {
-                match capture(t, settings.record_mouse_cursor) {
-                    Ok(mut frame) => {
-                        if settings.showclick_halo || settings.showclick_on {
-                            apply_cursor_effects(&mut frame, *rx, *ry, &settings, click_tracker.as_ref());
-                        }
-                        if settings.container == Container::Avi {
-                            if writer.is_none() {
-                                if let Some(p) = avi_path.as_ref() {
-                                    match AviWriter::new(p, frame.width, frame.height, fps) {
-                                        Ok(w) => writer = Some(w),
-                                        Err(e) => {
-                                            let _ = evt_tx.send(Event::Message(format!("avi create: {}", e)));
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                            match encode_jpeg(&frame, JPEG_QUALITY) {
-                                Ok(bytes) => {
-                                    if let Some(w) = writer.as_mut() {
-                                        if let Err(e) = w.write_frame_jpeg(&bytes) {
-                                            let _ = evt_tx.send(Event::Message(format!("avi write: {}", e)));
-                                        } else {
-                                            frame_count += 1;
-                                            let _ = evt_tx.send(Event::FrameCount(frame_count));
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = evt_tx.send(Event::Message(format!("jpeg encode: {}", e)));
-                                }
-                            }
-                        } else if let Err(e) = write_live_frame(
-                            &settings,
-                            &mut live,
-                            video_tmp.as_ref(),
-                            &frame,
-                            fps,
-                            &mut frame_size,
-                            &evt_tx,
-                        ) {
-                            let _ = evt_tx.send(Event::Message(e));
-                        } else {
-                            frame_count += 1;
-                            let _ = evt_tx.send(Event::FrameCount(frame_count));
-                        }
-                    }
-                    Err(e) => {
-                        let _ = evt_tx.send(Event::Message(format!("capture: {}", e)));
-                    }
+                if capture_and_store_frame(
+                    &settings,
+                    t,
+                    *rx,
+                    *ry,
+                    click_tracker.as_ref(),
+                    &mut writer,
+                    &mut live,
+                    avi_path.as_ref(),
+                    video_tmp.as_ref(),
+                    fps,
+                    &mut frame_size,
+                    &mut frame_count,
+                    &evt_tx,
+                ) {
+                    let _ = evt_tx.send(Event::FrameCount(frame_count));
                 }
             }
             let remaining = frame_period.saturating_sub(frame_start.elapsed());
@@ -561,10 +552,13 @@ fn write_live_frame(
         let Some(output) = video_tmp.cloned() else {
             return Err("missing live encode output path".into());
         };
-        let mut choice = resolve_runtime_encoder(settings);
+        let mut choice = resolve_runtime_encoder_for_size(settings, Some((frame.width, frame.height)));
         if settings.container == Container::Gif {
             choice.video_encoder = "libx264".into();
+            choice.hardware = false;
             choice.label = "libx264 (GIF intermediate)".into();
+        } else if choice.label.contains("below NVENC minimum") {
+            let _ = evt_tx.send(Event::Message(format!("Encoder: {}", choice.label)));
         }
         match LiveEncoder::start(&ffmpeg, settings, frame.width, frame.height, fps, &choice.video_encoder, output.clone()) {
             Ok(enc) => {
@@ -623,6 +617,77 @@ fn build_resolved_target(
         y,
         format!("Recording {}x{} at ({}, {})", w, h, x, y),
     ))
+}
+
+fn capture_and_store_frame(
+    settings: &Settings,
+    target: &CaptureTarget,
+    rx: i32,
+    ry: i32,
+    click_tracker: Option<&ClickTracker>,
+    writer: &mut Option<AviWriter>,
+    live: &mut Option<LiveEncoder>,
+    avi_path: Option<&PathBuf>,
+    video_tmp: Option<&PathBuf>,
+    fps: u32,
+    frame_size: &mut Option<(u32, u32)>,
+    frame_count: &mut u32,
+    evt_tx: &Sender<Event>,
+) -> bool {
+    match capture(target, settings.record_mouse_cursor) {
+        Ok(mut frame) => {
+            if settings.showclick_halo || settings.showclick_on {
+                apply_cursor_effects(&mut frame, rx, ry, settings, click_tracker);
+            }
+            if settings.container == Container::Avi {
+                if writer.is_none() {
+                    if let Some(p) = avi_path {
+                        match AviWriter::new(p, frame.width, frame.height, fps) {
+                            Ok(w) => *writer = Some(w),
+                            Err(e) => {
+                                let _ = evt_tx.send(Event::Message(format!("avi create: {}", e)));
+                                return false;
+                            }
+                        }
+                    }
+                }
+                match encode_jpeg(&frame, JPEG_QUALITY) {
+                    Ok(bytes) => {
+                        if let Some(w) = writer.as_mut() {
+                            if let Err(e) = w.write_frame_jpeg(&bytes) {
+                                let _ = evt_tx.send(Event::Message(format!("avi write: {}", e)));
+                                return false;
+                            }
+                            *frame_count += 1;
+                            return true;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(Event::Message(format!("jpeg encode: {}", e)));
+                    }
+                }
+                false
+            } else if let Err(e) = write_live_frame(
+                settings,
+                live,
+                video_tmp,
+                &frame,
+                fps,
+                frame_size,
+                evt_tx,
+            ) {
+                let _ = evt_tx.send(Event::Message(e));
+                false
+            } else {
+                *frame_count += 1;
+                true
+            }
+        }
+        Err(e) => {
+            let _ = evt_tx.send(Event::Message(format!("capture: {}", e)));
+            false
+        }
+    }
 }
 
 fn encode_jpeg(frame: &crate::capture::Frame, quality: u32) -> Result<Vec<u8>, String> {
@@ -801,7 +866,16 @@ mod tests {
         ));
         let handle = spawn_recorder(s, None);
         send_command(&handle, Command::Start);
-        thread::sleep(Duration::from_millis(300));
+        let mut saw_frame = false;
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(50));
+            let events = drain_events(&handle);
+            if events.iter().any(|e| matches!(e, Event::FrameCount(n) if *n > 0)) {
+                saw_frame = true;
+                break;
+            }
+        }
+        assert!(saw_frame, "recorder produced no frames before stop");
         send_command(&handle, Command::Stop);
         let mut saved = false;
         for _ in 0..50 {
