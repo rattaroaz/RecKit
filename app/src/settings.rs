@@ -16,6 +16,7 @@ pub enum Container {
     Webm,
     Mov,
     Avi,
+    Gif,
 }
 
 impl Container {
@@ -26,6 +27,7 @@ impl Container {
             Container::Webm => "webm",
             Container::Mov => "mov",
             Container::Avi => "avi",
+            Container::Gif => "gif",
         }
     }
 
@@ -35,17 +37,19 @@ impl Container {
             "webm" => Container::Webm,
             "mov" => Container::Mov,
             "avi" => Container::Avi,
+            "gif" => Container::Gif,
             _ => Container::Mp4,
         }
     }
 
-    pub fn all() -> [Container; 5] {
+    pub fn all() -> [Container; 6] {
         [
             Container::Mp4,
             Container::Mkv,
             Container::Webm,
             Container::Mov,
             Container::Avi,
+            Container::Gif,
         ]
     }
 }
@@ -54,6 +58,7 @@ impl Container {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoCodec {
     X264,
+    Hevc,
     Vp8,
     Mpeg4,
 }
@@ -62,6 +67,7 @@ impl VideoCodec {
     pub fn as_str(self) -> &'static str {
         match self {
             VideoCodec::X264 => "x264",
+            VideoCodec::Hevc => "hevc",
             VideoCodec::Vp8 => "vp8",
             VideoCodec::Mpeg4 => "mpeg4",
         }
@@ -69,14 +75,15 @@ impl VideoCodec {
 
     pub fn from_str(s: &str) -> VideoCodec {
         match s.to_ascii_lowercase().as_str() {
+            "hevc" | "h265" | "libx265" | "hevc_nvenc" => VideoCodec::Hevc,
             "vp8" | "libvpx" => VideoCodec::Vp8,
             "mpeg4" => VideoCodec::Mpeg4,
             _ => VideoCodec::X264,
         }
     }
 
-    pub fn all() -> [VideoCodec; 3] {
-        [VideoCodec::X264, VideoCodec::Vp8, VideoCodec::Mpeg4]
+    pub fn all() -> [VideoCodec; 4] {
+        [VideoCodec::X264, VideoCodec::Hevc, VideoCodec::Vp8, VideoCodec::Mpeg4]
     }
 }
 

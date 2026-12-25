@@ -3,6 +3,10 @@ target/
 **/target/
 *.pdb
 
+# Downloaded FFmpeg used at build time; never commit the binary
+app/ffmpeg-cache/
+**/ffmpeg.exe
+
 # Logs & temporary files
 *.log
 *.tmp
