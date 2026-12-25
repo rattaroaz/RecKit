@@ -164,6 +164,7 @@ pub fn packet_to_recorder_f32(bytes: &[u8], format: PcmFormat) -> Vec<f32> {
 }
 
 /// Mix two stereo f32 buffers of equal length with hard clipping protection.
+#[cfg(test)]
 pub fn mix_stereo_clipped(a: &[f32], b: &[f32]) -> Vec<f32> {
     let n = a.len().min(b.len());
     let mut out = Vec::with_capacity(n);
@@ -174,6 +175,7 @@ pub fn mix_stereo_clipped(a: &[f32], b: &[f32]) -> Vec<f32> {
 }
 
 /// Mix two s16le stereo WAV payloads (after the 44-byte header) with clipping.
+#[cfg(test)]
 pub fn mix_s16le_clipped(a: &[u8], b: &[u8]) -> Vec<u8> {
     let n = (a.len().min(b.len()) / 2) * 2;
     let mut out = Vec::with_capacity(n);

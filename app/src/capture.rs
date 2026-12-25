@@ -477,7 +477,10 @@ impl CaptureSession {
                         }
                     }
                 }
-                self.backend = CaptureBackend::Gdi;
+                self.backend = crate::capture_backend::fallback_after_failure(
+                    CaptureBackend::Wgc,
+                    crate::capture_backend::HardwareFailure::Unavailable,
+                );
                 capture_gdi_window(hwnd, draw_cursor)
             }
             CaptureTarget::Fullscreen(_) | CaptureTarget::Area { .. } => {
@@ -492,7 +495,14 @@ impl CaptureSession {
                 let monitor = monitors
                     .iter()
                     .find(|m| {
-                        sx >= m.x && sy >= m.y && sx < m.x + m.width && sy < m.y + m.height
+                        RectI {
+                            x: m.x,
+                            y: m.y,
+                            w: m.width,
+                            h: m.height,
+                        }
+                        .contains_rect(area)
+                            || (sx >= m.x && sy >= m.y && sx < m.x + m.width && sy < m.y + m.height)
                     })
                     .or_else(|| monitors.first());
                 if let Some(mon) = monitor {
@@ -553,7 +563,10 @@ impl CaptureSession {
                         }
                     }
                 }
-                self.backend = CaptureBackend::Gdi;
+                self.backend = crate::capture_backend::fallback_after_failure(
+                    CaptureBackend::Dxgi,
+                    crate::capture_backend::HardwareFailure::AccessLost,
+                );
                 capture_gdi(target, draw_cursor)
             }
         }

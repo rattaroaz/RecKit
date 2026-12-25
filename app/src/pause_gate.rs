@@ -5,8 +5,11 @@
 //! (overflow). Resume continues the same timeline: paused wall time is omitted
 //! from both streams.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
 use std::time::Duration;
 
 /// Cloneable pause flag shared by the recorder thread and audio capture threads.
@@ -30,9 +33,13 @@ impl PauseGate {
         self.paused.store(false, Ordering::SeqCst);
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     /// True when captured samples/frames should be written to the encoder/WAV.
     pub fn should_write(&self) -> bool {
-        !self.paused.load(Ordering::SeqCst)
+        !self.is_paused()
     }
 }
 
@@ -47,6 +54,7 @@ impl Default for PauseGate {
 /// Each tick advances wall time. While paused, neither video frames nor audio
 /// samples are counted. After any number of pause/resume cycles the written
 /// audio duration matches the written video duration.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct AvSyncClock {
     fps: u32,
@@ -58,6 +66,7 @@ pub struct AvSyncClock {
     audio_accum_ns: u64,
 }
 
+#[cfg(test)]
 impl AvSyncClock {
     pub fn new(fps: u32, sample_rate: u32) -> Self {
         Self {
@@ -151,12 +160,14 @@ pub fn gated_frame_count(paused: bool, packet_frames: u32) -> u32 {
 }
 
 /// Shared generation counter so tests can observe pause/resume edges.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct PauseEpoch {
     epoch: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 impl PauseEpoch {
     pub fn new() -> Self {
         Self::default()

@@ -301,17 +301,21 @@ fn run_wasapi_mic(
                     break;
                 }
                 let byte_len = (num_frames as usize) * block_align;
-                if byte_len > 0 && pause.should_write() {
-                    let converted = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                if crate::pause_gate::gated_frame_count(pause.is_paused(), num_frames) > 0
+                    && byte_len > 0
+                {
+                    let packet = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                         || data_ptr.is_null()
                     {
-                        let silence = vec![0u8; byte_len];
-                        packet_to_recorder_f32(&silence, format)
+                        vec![0u8; byte_len]
                     } else {
-                        let slice = std::slice::from_raw_parts(data_ptr, byte_len);
-                        packet_to_recorder_f32(slice, format)
+                        std::slice::from_raw_parts(data_ptr, byte_len).to_vec()
                     };
-                    let _ = sink.write_f32_stereo(&converted);
+                    let gated = crate::pause_gate::gate_audio_packet(&pause, &packet);
+                    if !gated.is_empty() {
+                        let converted = packet_to_recorder_f32(gated, format);
+                        let _ = sink.write_f32_stereo(&converted);
+                    }
                 }
                 let _ = capture_client.ReleaseBuffer(num_frames);
             }
