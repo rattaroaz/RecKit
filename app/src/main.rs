@@ -5,21 +5,29 @@ mod avi;
 mod capture;
 mod snapshot;
 mod wasapi_loopback;
+mod wasapi_mic;
+mod audio_pcm;
+mod pause_gate;
 mod area_overlay;
 mod visual_aids;
 mod camera;
 mod bg_key;
 mod ffmpeg;
 mod encode;
+mod capture_backend;
 mod recorder;
 mod app_ui;
+#[cfg(windows)]
+mod dxgi_capture;
+#[cfg(windows)]
+mod wgc_capture;
 
 use crate::avi::AviWriter;
 use crate::capture::CaptureTarget;
 use crate::settings::SnapshotFormat;
 
 fn print_help() {
-    println!("RecKit v0.3.0 usage:");
+    println!("RecKit v0.4.0 usage:");
     println!("  RecKit            Launch GUI");
     println!("  RecKit --help     Print this help");
     println!("  RecKit --selftest Capture primary screen, write MJPEG AVI + PNG snapshot to temp dir");

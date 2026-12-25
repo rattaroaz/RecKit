@@ -1,10 +1,9 @@
 //! Recorder thread: captures frames, applies Showclick/Halo/Camera PiP,
-//! records Microphone (DirectShow) and/or System Sound (WASAPI loopback),
+//! records Microphone (WASAPI) and/or System Sound (WASAPI loopback),
 //! and pipes frames into the bundled FFmpeg encoder while recording.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::process::Command as ProcessCommand;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +12,8 @@ use jpeg_encoder::{ColorType, Encoder};
 
 use crate::avi::AviWriter;
 use crate::camera::enumerate_video_devices;
-use crate::capture::{capture, resolve_target_rect, CaptureTarget};
+use crate::capture::{resolve_target_rect, CaptureSession, CaptureTarget};
+use crate::pause_gate::PauseGate;
 use crate::encode::{
     cpu_fallback_encoder, encoder_capabilities, gif_palettegen_args, gif_paletteuse_args, hide_console,
     mux_audio_args, resolve_runtime_encoder, resolve_runtime_encoder_for_size, run_ffmpeg, LiveEncoder,
@@ -24,6 +24,7 @@ use crate::settings::{
 };
 use crate::visual_aids::{apply_cursor_effects, ClickTracker};
 use crate::wasapi_loopback::WasapiLoopbackCapture;
+use crate::wasapi_mic::{enumerate_capture_devices, match_capture_device, WasapiMicCapture};
 
 const JPEG_QUALITY: u32 = 85;
 
@@ -69,6 +70,10 @@ pub fn probe_ffmpeg_encoders() -> Vec<String> {
 }
 
 pub fn enumerate_audio_devices() -> Vec<String> {
+    let wasapi = enumerate_capture_devices();
+    if !wasapi.is_empty() {
+        return wasapi;
+    }
     let Some(ffmpeg) = find_ffmpeg() else {
         return Vec::new();
     };
@@ -132,65 +137,6 @@ pub fn spawn_recorder(settings: Settings, selected_window: Option<isize>) -> Rec
     }
 }
 
-struct MicCapture {
-    child: Child,
-    wav_path: PathBuf,
-}
-
-impl MicCapture {
-    fn start(ffmpeg: &Path, device: &str, wav_path: PathBuf) -> Result<Self, String> {
-        let mut cmd = ProcessCommand::new(ffmpeg);
-        cmd.args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "dshow",
-            "-i",
-            &format!("audio={}", device),
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-        ]);
-        cmd.arg(&wav_path);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        hide_console(&mut cmd);
-        let child = cmd.spawn().map_err(|e| format!("mic spawn: {}", e))?;
-        Ok(Self { child, wav_path })
-    }
-
-    fn stop(mut self) -> Option<PathBuf> {
-        if let Some(mut stdin) = self.child.stdin.take() {
-            let _ = stdin.write_all(b"q\n");
-            let _ = stdin.flush();
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    break;
-                }
-            }
-        }
-        if std::fs::metadata(&self.wav_path).map(|m| m.len() > 44).unwrap_or(false) {
-            Some(self.wav_path)
-        } else {
-            let _ = std::fs::remove_file(&self.wav_path);
-            None
-        }
-    }
-}
-
 fn recorder_loop(
     settings: Settings,
     selected_window: Option<isize>,
@@ -203,8 +149,11 @@ fn recorder_loop(
     let mut live: Option<LiveEncoder> = None;
     let mut avi_path: Option<PathBuf> = None;
     let mut video_tmp: Option<PathBuf> = None;
-    let mut mic_cap: Option<MicCapture> = None;
+    let mut mic_cap: Option<WasapiMicCapture> = None;
     let mut sys_cap: Option<WasapiLoopbackCapture> = None;
+    let pause_gate = PauseGate::new();
+    let mut capture_session = CaptureSession::new();
+    let mut logged_backend = false;
     let mut click_tracker: Option<ClickTracker> = None;
     let mut start_time: Option<Instant> = None;
     let mut paused_total = Duration::ZERO;
@@ -311,7 +260,7 @@ fn recorder_loop(
                         if settings.system_sound {
                             let sys_wav = std::env::temp_dir()
                                 .join(format!("reckit-sys-{}.wav", stamp));
-                            match WasapiLoopbackCapture::start(sys_wav) {
+                            match WasapiLoopbackCapture::start(sys_wav, pause_gate.clone()) {
                                 Ok(cap) => {
                                     let _ = evt_tx.send(Event::Message("System sound (WASAPI loopback) active".to_string()));
                                     sys_cap = Some(cap);
@@ -322,27 +271,22 @@ fn recorder_loop(
                             }
                         }
                         if settings.microphone {
-                            if let Some(ffmpeg) = find_ffmpeg() {
-                                let device = if !settings.audio_device.trim().is_empty() {
-                                    Some(settings.audio_device.trim().to_string())
-                                } else {
-                                    enumerate_audio_devices().into_iter().next()
-                                };
-                                if let Some(dev) = device {
-                                    let mic_wav = std::env::temp_dir()
-                                        .join(format!("reckit-mic-{}.wav", stamp));
-                                    match MicCapture::start(&ffmpeg, &dev, mic_wav) {
-                                        Ok(cap) => {
-                                            let _ = evt_tx.send(Event::Message(format!("Microphone active: {}", dev)));
-                                            mic_cap = Some(cap);
-                                        }
-                                        Err(e) => {
-                                            let _ = evt_tx.send(Event::Message(format!("Microphone unavailable: {}", e)));
-                                        }
+                            let devices = enumerate_audio_devices();
+                            let device = match_capture_device(&settings.audio_device, &devices);
+                            if let Some(dev) = device {
+                                let mic_wav = std::env::temp_dir()
+                                    .join(format!("reckit-mic-{}.wav", stamp));
+                                match WasapiMicCapture::start(mic_wav, Some(dev.clone()), pause_gate.clone()) {
+                                    Ok(cap) => {
+                                        let _ = evt_tx.send(Event::Message(format!("Microphone (WASAPI) active: {}", dev)));
+                                        mic_cap = Some(cap);
                                     }
-                                } else {
-                                    let _ = evt_tx.send(Event::Message("No microphone detected".to_string()));
+                                    Err(e) => {
+                                        let _ = evt_tx.send(Event::Message(format!("Microphone unavailable: {}", e)));
+                                    }
                                 }
+                            } else {
+                                let _ = evt_tx.send(Event::Message("No microphone detected".to_string()));
                             }
                         }
                     }
@@ -359,6 +303,8 @@ fn recorder_loop(
                     let _ = evt_tx.send(Event::State(RecorderState::Recording));
                     active = true;
                     paused = false;
+                    pause_gate.resume();
+                    logged_backend = false;
                     start_time = Some(Instant::now());
                     paused_total = Duration::ZERO;
                     pause_started = None;
@@ -387,6 +333,7 @@ fn recorder_loop(
                 Command::Pause => {
                     if active && !paused {
                         paused = true;
+                        pause_gate.pause();
                         pause_started = Some(Instant::now());
                         let _ = evt_tx.send(Event::State(RecorderState::Paused));
                     }
@@ -394,6 +341,7 @@ fn recorder_loop(
                 Command::Continue => {
                     if active && paused {
                         paused = false;
+                        pause_gate.resume();
                         if let Some(ps) = pause_started.take() {
                             paused_total += ps.elapsed();
                         }
@@ -426,6 +374,8 @@ fn recorder_loop(
                                     &mut frame_size,
                                     &mut frame_count,
                                     &evt_tx,
+                                    &mut capture_session,
+                                    &mut logged_backend,
                                 ) {
                                     let _ = evt_tx.send(Event::FrameCount(frame_count));
                                 }
@@ -513,6 +463,8 @@ fn recorder_loop(
                     &mut frame_size,
                     &mut frame_count,
                     &evt_tx,
+                    &mut capture_session,
+                    &mut logged_backend,
                 ) {
                     let _ = evt_tx.send(Event::FrameCount(frame_count));
                 }
@@ -633,60 +585,92 @@ fn capture_and_store_frame(
     frame_size: &mut Option<(u32, u32)>,
     frame_count: &mut u32,
     evt_tx: &Sender<Event>,
+    session: &mut CaptureSession,
+    logged_backend: &mut bool,
 ) -> bool {
-    match capture(target, settings.record_mouse_cursor) {
-        Ok(mut frame) => {
-            if settings.showclick_halo || settings.showclick_on {
-                apply_cursor_effects(&mut frame, rx, ry, settings, click_tracker);
-            }
-            if settings.container == Container::Avi {
-                if writer.is_none() {
-                    if let Some(p) = avi_path {
-                        match AviWriter::new(p, frame.width, frame.height, fps) {
-                            Ok(w) => *writer = Some(w),
-                            Err(e) => {
-                                let _ = evt_tx.send(Event::Message(format!("avi create: {}", e)));
-                                return false;
-                            }
-                        }
-                    }
-                }
-                match encode_jpeg(&frame, JPEG_QUALITY) {
-                    Ok(bytes) => {
-                        if let Some(w) = writer.as_mut() {
-                            if let Err(e) = w.write_frame_jpeg(&bytes) {
-                                let _ = evt_tx.send(Event::Message(format!("avi write: {}", e)));
-                                return false;
-                            }
-                            *frame_count += 1;
-                            return true;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = evt_tx.send(Event::Message(format!("jpeg encode: {}", e)));
-                    }
-                }
-                false
-            } else if let Err(e) = write_live_frame(
-                settings,
-                live,
-                video_tmp,
-                &frame,
-                fps,
-                frame_size,
-                evt_tx,
-            ) {
-                let _ = evt_tx.send(Event::Message(e));
-                false
-            } else {
-                *frame_count += 1;
-                true
-            }
+    match session.capture(target, settings.record_mouse_cursor) {
+        Ok(frame) if !*logged_backend => {
+            *logged_backend = true;
+            let _ = evt_tx.send(Event::Message(format!(
+                "Capture backend: {}",
+                session.backend_label()
+            )));
+            store_captured_frame(
+                settings, rx, ry, click_tracker, writer, live, avi_path, video_tmp, fps, frame_size,
+                frame_count, evt_tx, frame,
+            )
         }
+        Ok(frame) => store_captured_frame(
+            settings, rx, ry, click_tracker, writer, live, avi_path, video_tmp, fps, frame_size,
+            frame_count, evt_tx, frame,
+        ),
         Err(e) => {
             let _ = evt_tx.send(Event::Message(format!("capture: {}", e)));
             false
         }
+    }
+}
+
+fn store_captured_frame(
+    settings: &Settings,
+    rx: i32,
+    ry: i32,
+    click_tracker: Option<&ClickTracker>,
+    writer: &mut Option<AviWriter>,
+    live: &mut Option<LiveEncoder>,
+    avi_path: Option<&PathBuf>,
+    video_tmp: Option<&PathBuf>,
+    fps: u32,
+    frame_size: &mut Option<(u32, u32)>,
+    frame_count: &mut u32,
+    evt_tx: &Sender<Event>,
+    mut frame: crate::capture::Frame,
+) -> bool {
+    if settings.showclick_halo || settings.showclick_on {
+        apply_cursor_effects(&mut frame, rx, ry, settings, click_tracker);
+    }
+    if settings.container == Container::Avi {
+        if writer.is_none() {
+            if let Some(p) = avi_path {
+                match AviWriter::new(p, frame.width, frame.height, fps) {
+                    Ok(w) => *writer = Some(w),
+                    Err(e) => {
+                        let _ = evt_tx.send(Event::Message(format!("avi create: {}", e)));
+                        return false;
+                    }
+                }
+            }
+        }
+        match encode_jpeg(&frame, JPEG_QUALITY) {
+            Ok(bytes) => {
+                if let Some(w) = writer.as_mut() {
+                    if let Err(e) = w.write_frame_jpeg(&bytes) {
+                        let _ = evt_tx.send(Event::Message(format!("avi write: {}", e)));
+                        return false;
+                    }
+                    *frame_count += 1;
+                    return true;
+                }
+            }
+            Err(e) => {
+                let _ = evt_tx.send(Event::Message(format!("jpeg encode: {}", e)));
+            }
+        }
+        false
+    } else if let Err(e) = write_live_frame(
+        settings,
+        live,
+        video_tmp,
+        &frame,
+        fps,
+        frame_size,
+        evt_tx,
+    ) {
+        let _ = evt_tx.send(Event::Message(e));
+        false
+    } else {
+        *frame_count += 1;
+        true
     }
 }
 
@@ -959,5 +943,33 @@ mod tests {
         s.monitor_index = 0;
         let (t_full, _, _, _) = build_resolved_target(&s, None).expect("fullscreen target");
         match t_full { CaptureTarget::Area { w, h, .. } => assert!(w >= 640 && h >= 360), _ => panic!() }
+    }
+
+    #[test]
+    fn pause_resume_audio_gating_stays_aligned_with_video() {
+        use crate::pause_gate::{AvSyncClock, PauseGate};
+        let gate = PauseGate::new();
+        let mut clock = AvSyncClock::new(25, 48_000);
+        let step = Duration::from_millis(8);
+        for cycle in 0..4 {
+            gate.resume();
+            clock.resume();
+            for _ in 0..25 {
+                assert!(gate.should_write());
+                clock.tick(step);
+            }
+            gate.pause();
+            clock.pause();
+            for _ in 0..10 {
+                assert!(!gate.should_write());
+                let (f, s) = clock.tick(step);
+                assert_eq!((f, s), (0, 0), "cycle {cycle} wrote during pause");
+            }
+        }
+        gate.resume();
+        clock.resume();
+        assert!(clock.video_frames() > 0);
+        assert!(clock.audio_samples() > 0);
+        assert!(clock.drift() <= Duration::from_millis(40));
     }
 }

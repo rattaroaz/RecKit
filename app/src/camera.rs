@@ -1,10 +1,11 @@
 //! DirectShow webcam enumeration and live floating topmost Camera Preview Window
 //! (QvkCameraWindow equivalent).
 //!
-//! Streams 640x480 raw bgr24 frames from the selected DirectShow webcam via
-//! ffmpeg into a draggable, resizable, topmost Win32 popup window. Because the
-//! floating window sits directly on the desktop where the user placed it, GDI
-//! screen capture records it automatically with zero DirectShow device conflict.
+//! Streams raw bgr24 frames at the user-selected `camera_resolution` from the
+//! selected DirectShow webcam via ffmpeg into a draggable, resizable, topmost
+//! Win32 popup window. Because the floating window sits directly on the desktop
+//! where the user placed it, screen capture records it automatically with zero
+//! DirectShow device conflict.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -18,8 +19,100 @@ use std::time::Duration;
 use crate::bg_key;
 use crate::settings::{CameraCorner, ViewShape};
 
-const CAM_SRC_W: u32 = 640;
-const CAM_SRC_H: u32 = 480;
+static CAM_SRC_W: AtomicU32 = AtomicU32::new(640);
+static CAM_SRC_H: AtomicU32 = AtomicU32::new(480);
+
+pub const CAMERA_RESOLUTIONS: &[&str] = &["320x240", "640x480", "1280x720", "1920x1080"];
+
+/// Parse a `WIDTHxHEIGHT` camera resolution string.
+pub fn parse_camera_resolution(s: &str) -> Option<(u32, u32)> {
+    let trimmed = s.trim().to_ascii_lowercase();
+    let (w, h) = trimmed.split_once('x')?;
+    let width = w.trim().parse::<u32>().ok()?;
+    let height = h.trim().parse::<u32>().ok()?;
+    if width >= 16 && height >= 16 && width <= 7680 && height <= 4320 {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+pub fn camera_src_size() -> (u32, u32) {
+    (CAM_SRC_W.load(Ordering::SeqCst), CAM_SRC_H.load(Ordering::SeqCst))
+}
+
+fn set_camera_src_size(w: u32, h: u32) {
+    CAM_SRC_W.store(w.max(16), Ordering::SeqCst);
+    CAM_SRC_H.store(h.max(16), Ordering::SeqCst);
+}
+
+/// Choose an exact format if the device offers it, otherwise the nearest by pixel area.
+pub fn nearest_camera_format(requested: (u32, u32), offered: &[(u32, u32)]) -> (u32, u32) {
+    if offered.is_empty() {
+        return requested;
+    }
+    if offered.iter().any(|&f| f == requested) {
+        return requested;
+    }
+    let req_area = requested.0 as i64 * requested.1 as i64;
+    offered
+        .iter()
+        .copied()
+        .min_by_key(|&(w, h)| {
+            let area = w as i64 * h as i64;
+            let aspect_req = requested.0 as f32 / requested.1.max(1) as f32;
+            let aspect = w as f32 / h.max(1) as f32;
+            let aspect_pen = ((aspect - aspect_req).abs() * 1000.0) as i64;
+            (area - req_area).abs() + aspect_pen
+        })
+        .unwrap_or(requested)
+}
+
+/// Parse `s=WIDTHxHEIGHT` entries from ffmpeg dshow `-list_options` output.
+pub fn parse_dshow_camera_formats(stderr: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for line in stderr.lines() {
+        let lower = line.to_ascii_lowercase();
+        let mut rest = lower.as_str();
+        while let Some(idx) = rest.find("s=") {
+            rest = &rest[idx + 2..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == 'x')
+                .collect();
+            if let Some(fmt) = parse_camera_resolution(&token) {
+                if !out.contains(&fmt) {
+                    out.push(fmt);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn list_camera_formats(ffmpeg_path: &Path, device: &str) -> Vec<(u32, u32)> {
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-list_options",
+        "true",
+        "-f",
+        "dshow",
+        "-i",
+        &format!("video={}", device),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    parse_dshow_camera_formats(&String::from_utf8_lossy(&out.stderr))
+}
 
 pub const CAMERA_ZOOM_MIN: u32 = 15;
 pub const CAMERA_ZOOM_MAX: u32 = 250;
@@ -111,6 +204,7 @@ struct PreviewConfig {
 /// Live floating topmost Camera Preview Window handle.
 pub struct CameraPreviewHandle {
     device: String,
+    resolution: String,
     cfg: Arc<Mutex<PreviewConfig>>,
     stop: Arc<AtomicBool>,
     child_holder: Arc<Mutex<Option<Child>>>,
@@ -134,13 +228,17 @@ impl CameraPreviewHandle {
         remove_background: bool,
         tolerance: u32,
         smoothing: u32,
+        resolution: &str,
     ) -> Result<Self, String> {
         let w = w.clamp(VIEW_MIN, VIEW_MAX);
         let h = h.clamp(VIEW_MIN, VIEW_MAX);
+        let requested = parse_camera_resolution(resolution).unwrap_or((640, 480));
+        set_camera_src_size(requested.0, requested.1);
+        let (src_w, src_h) = camera_src_size();
 
         let frame_buf = Arc::new(Mutex::new(FrameBuffer {
-            width: CAM_SRC_W,
-            height: CAM_SRC_H,
+            width: src_w,
+            height: src_h,
             bgr: Vec::new(),
             frame_seq: 0,
             error: None,
@@ -162,7 +260,7 @@ impl CameraPreviewHandle {
         }));
 
         let stop = Arc::new(AtomicBool::new(false));
-        let key = Arc::new(KeyState::new(remove_background, tolerance, smoothing));
+        let key = Arc::new(KeyState::new(remove_background, tolerance, smoothing, src_w, src_h));
         let child_holder: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
         // Spawn background ffmpeg dshow reader thread
@@ -191,6 +289,11 @@ impl CameraPreviewHandle {
 
         Ok(Self {
             device,
+            resolution: if parse_camera_resolution(resolution).is_some() {
+                resolution.to_string()
+            } else {
+                format!("{}x{}", src_w, src_h)
+            },
             cfg,
             stop,
             child_holder,
@@ -223,10 +326,15 @@ impl CameraPreviewHandle {
         &self.device
     }
 
+    pub fn resolution(&self) -> &str {
+        &self.resolution
+    }
+
     /// Update shape, mirror flags, and optionally size.
     pub fn update_style(&self, w: i32, h: i32, shape: ViewShape, mirror_h: bool, mirror_v: bool) {
         if let Ok(mut c) = self.cfg.lock() {
-            let (w, h) = clamp_viewer_size(shape, w, h, c.zoom, CAM_SRC_W, CAM_SRC_H);
+            let (src_w, src_h) = camera_src_size();
+            let (w, h) = clamp_viewer_size(shape, w, h, c.zoom, src_w, src_h);
             let size_changed = c.w != w || c.h != h;
             let style_changed =
                 size_changed || c.shape != shape || c.mirror_h != mirror_h || c.mirror_v != mirror_v;
@@ -391,9 +499,9 @@ pub struct KeyState {
 }
 
 impl KeyState {
-    fn new(remove_background: bool, tolerance: u32, smoothing: u32) -> Self {
+    fn new(remove_background: bool, tolerance: u32, smoothing: u32, src_w: u32, src_h: u32) -> Self {
         let loaded = bg_key::load_model_from(&bg_key::reference_path())
-            .filter(|m| m.width == CAM_SRC_W && m.height == CAM_SRC_H);
+            .filter(|m| m.width == src_w && m.height == src_h);
         let dims = loaded.as_ref().map(|m| (m.width, m.height));
         Self {
             remove_background: AtomicBool::new(remove_background),
@@ -461,6 +569,26 @@ fn run_camera_ffmpeg_reader(
     child_holder: Arc<Mutex<Option<Child>>>,
     key: Arc<KeyState>,
 ) {
+    let offered = list_camera_formats(&ffmpeg_path, &device);
+    if !offered.is_empty() {
+        let chosen = nearest_camera_format(camera_src_size(), &offered);
+        set_camera_src_size(chosen.0, chosen.1);
+        if let Ok(mut fb) = frame_buf.lock() {
+            fb.width = chosen.0;
+            fb.height = chosen.1;
+        }
+        if let Some(model) = bg_key::load_model_from(&bg_key::reference_path()) {
+            if model.width != chosen.0 || model.height != chosen.1 {
+                if let Ok(mut r) = key.reference.lock() {
+                    *r = None;
+                }
+                if let Ok(mut d) = key.reference_dims.lock() {
+                    *d = None;
+                }
+            }
+        }
+    }
+    let (src_w, src_h) = camera_src_size();
     let mut cmd = Command::new(&ffmpeg_path);
     cmd.args([
         "-hide_banner",
@@ -469,11 +597,11 @@ fn run_camera_ffmpeg_reader(
         "-f",
         "dshow",
         "-video_size",
-        &format!("{}x{}", CAM_SRC_W, CAM_SRC_H),
+        &format!("{}x{}", src_w, src_h),
         "-i",
         &format!("video={}", device),
         "-vf",
-        &format!("scale={}:{}", CAM_SRC_W, CAM_SRC_H),
+        &format!("scale={}:{}", src_w, src_h),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -512,7 +640,8 @@ fn run_camera_ffmpeg_reader(
         *guard = Some(child);
     }
 
-    let frame_bytes = (CAM_SRC_W as usize) * (CAM_SRC_H as usize) * 3;
+    let (src_w, src_h) = camera_src_size();
+    let frame_bytes = (src_w as usize) * (src_h as usize) * 3;
     let mut raw = vec![0u8; frame_bytes];
     let mut burst: Vec<Vec<u8>> = Vec::new();
     let mut countdown = bg_key::CaptureCountdown::new();
@@ -576,7 +705,7 @@ fn run_camera_ffmpeg_reader(
                         countdown.finish_sampling();
                         key.phase.store(0, Ordering::SeqCst);
                         if let Some(model) =
-                            bg_key::model_from_frames(&burst, CAM_SRC_W, CAM_SRC_H)
+                            bg_key::model_from_frames(&burst, src_w, src_h)
                         {
                             let path = bg_key::reference_path();
                             let _ = bg_key::save_model_to(&path, &model);
@@ -584,9 +713,9 @@ fn run_camera_ffmpeg_reader(
                                 *r = Some(Arc::new(model));
                             }
                             if let Ok(mut d) = key.reference_dims.lock() {
-                                *d = Some((CAM_SRC_W, CAM_SRC_H));
+                                *d = Some((src_w, src_h));
                             }
-                            key.set_status(bg_key::status_text(Some((CAM_SRC_W, CAM_SRC_H))));
+                            key.set_status(bg_key::status_text(Some((src_w, src_h))));
                         }
                         burst.clear();
                     }
@@ -780,7 +909,8 @@ pub fn resize_from_drag(
         } else {
             h
         };
-        let (max_d, _) = max_viewer_size(shape, zoom_percent, CAM_SRC_W, CAM_SRC_H);
+        let (src_w, src_h) = camera_src_size();
+        let (max_d, _) = max_viewer_size(shape, zoom_percent, src_w, src_h);
         let d = d.clamp(VIEW_MIN, max_d);
         let nx = if left {
             x0 + w0 - d
@@ -798,7 +928,8 @@ pub fn resize_from_drag(
         };
         return (nx, ny, d, d);
     }
-    let (max_w, max_h) = max_viewer_size(shape, zoom_percent, CAM_SRC_W, CAM_SRC_H);
+    let (src_w, src_h) = camera_src_size();
+    let (max_w, max_h) = max_viewer_size(shape, zoom_percent, src_w, src_h);
     w = w.clamp(VIEW_MIN, max_w);
     h = h.clamp(VIEW_MIN, max_h);
     let nx = if left { x0 + w0 - w } else { x0 };
@@ -1320,7 +1451,8 @@ fn run_camera_preview_window(
             let mut h = (rc.bottom - rc.top).max(1);
             let zoom_now = CAM_ZOOM.load(Ordering::SeqCst);
             let shape_now = shape_from_code(CAM_SHAPE.load(Ordering::SeqCst));
-            let (cw, ch) = clamp_viewer_size(shape_now, w, h, zoom_now, CAM_SRC_W, CAM_SRC_H);
+            let (src_w, src_h) = camera_src_size();
+            let (cw, ch) = clamp_viewer_size(shape_now, w, h, zoom_now, src_w, src_h);
             let dragging = CAM_DRAG.lock().ok().map(|d| d.is_some()).unwrap_or(false);
             if (cw, ch) != (w, h) && !dragging {
                 // Zooming out (or a shape change) left the viewer larger than the zoomed
@@ -1359,7 +1491,10 @@ fn run_camera_preview_window(
             let (sw, sh, frame, err) = frame_buf
                 .lock()
                 .map(|fb| (fb.width, fb.height, fb.bgr.clone(), fb.error.clone()))
-                .unwrap_or((CAM_SRC_W, CAM_SRC_H, Vec::new(), None));
+                .unwrap_or({
+                    let (sw, sh) = camera_src_size();
+                    (sw, sh, Vec::new(), None)
+                });
             last_frame_seq = seq;
             last_revision = revision;
             last_size = (w, h);
@@ -1679,6 +1814,38 @@ mod zoom_tests {
         assert_eq!(clamp_viewer_size(ViewShape::Circle, 800, 800, 100, 640, 480), (480, 480));
         // Scale is unchanged by the attempted expansion.
         assert!((view_scale(60) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn camera_resolution_parses_and_rejects_invalid() {
+        assert_eq!(parse_camera_resolution("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_camera_resolution(" 640X480 "), Some((640, 480)));
+        assert_eq!(parse_camera_resolution("320x240"), Some((320, 240)));
+        assert!(parse_camera_resolution("").is_none());
+        assert!(parse_camera_resolution("abc").is_none());
+        assert!(parse_camera_resolution("8x8").is_none());
+    }
+
+    #[test]
+    fn nearest_camera_format_falls_back_when_exact_missing() {
+        let offered = [(320, 240), (640, 480), (1280, 720)];
+        assert_eq!(nearest_camera_format((640, 480), &offered), (640, 480));
+        assert_eq!(nearest_camera_format((800, 600), &offered), (640, 480));
+        assert_eq!(nearest_camera_format((1920, 1080), &offered), (1280, 720));
+        assert_eq!(nearest_camera_format((1280, 720), &[]), (1280, 720));
+    }
+
+    #[test]
+    fn parse_dshow_camera_formats_reads_size_tokens() {
+        let sample = r#"
+[dshow @ 0x1]   pixel_format=yuyv422  min s=640x480 fps=30 max s=640x480 fps=30
+[dshow @ 0x1]   vcodec=mjpeg  min s=1280x720 fps=30 max s=1280x720 fps=30
+[dshow @ 0x1]   vcodec=mjpeg  min s=320x240 fps=30 max s=320x240 fps=30
+"#;
+        let formats = parse_dshow_camera_formats(sample);
+        assert!(formats.contains(&(640, 480)));
+        assert!(formats.contains(&(1280, 720)));
+        assert!(formats.contains(&(320, 240)));
     }
 
     #[test]

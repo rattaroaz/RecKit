@@ -1,19 +1,20 @@
 //! Real Windows WASAPI loopback audio capture (System Sound -> WAV).
 //!
 //! Captures the default audio render endpoint in shared loopback mode
-//! (AUDCLNT_STREAMFLAGS_LOOPBACK) and writes a standard WAV file (PCM or
-//! IEEE float, matching the system mix format) that ffmpeg muxes directly.
-//! A companion silent render stream keeps the Windows audio engine clocking
-//! continuously during silent periods so A/V sync stays exact and silent
-//! recordings still produce a valid audio track.
+//! (AUDCLNT_STREAMFLAGS_LOOPBACK), converts packets to 48 kHz stereo s16le, and
+//! writes a WAV that ffmpeg muxes. While the shared [`PauseGate`] is paused,
+//! packets are drained (so the capture buffer cannot overflow) and discarded so
+//! audio stays locked to the video timeline. A companion silent render stream
+//! keeps the Windows audio engine clocking during silent periods.
 
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+use crate::audio_pcm::{packet_to_recorder_f32, PcmFormat, SampleKind, WavSink};
+use crate::pause_gate::PauseGate;
 
 pub struct WasapiLoopbackCapture {
     stop_flag: Arc<AtomicBool>,
@@ -22,7 +23,7 @@ pub struct WasapiLoopbackCapture {
 }
 
 impl WasapiLoopbackCapture {
-    pub fn start(wav_path: PathBuf) -> Result<Self, String> {
+    pub fn start(wav_path: PathBuf, pause: PauseGate) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
         let path_clone = wav_path.clone();
@@ -31,10 +32,11 @@ impl WasapiLoopbackCapture {
         let join = thread::spawn(move || {
             #[cfg(windows)]
             {
-                run_wasapi_loopback(path_clone, stop_clone, ready_tx)
+                run_wasapi_loopback(path_clone, stop_clone, pause, ready_tx)
             }
             #[cfg(not(windows))]
             {
+                let _ = (path_clone, stop_clone, pause);
                 let _ = ready_tx.send(Err("WASAPI loopback requires Windows".to_string()));
                 Err("WASAPI loopback requires Windows".to_string())
             }
@@ -80,45 +82,17 @@ impl WasapiLoopbackCapture {
     }
 }
 
-fn write_wav_header<W: Write>(
-    w: &mut W,
-    audio_format: u16,
-    channels: u16,
-    sample_rate: u32,
-    bits_per_sample: u16,
-    data_bytes: u32,
-) -> std::io::Result<()> {
-    let block_align = channels * (bits_per_sample / 8);
-    let byte_rate = sample_rate * (block_align as u32);
-    let riff_size = 36u32.saturating_add(data_bytes);
-
-    w.write_all(b"RIFF")?;
-    w.write_all(&riff_size.to_le_bytes())?;
-    w.write_all(b"WAVE")?;
-    w.write_all(b"fmt ")?;
-    w.write_all(&16u32.to_le_bytes())?;
-    w.write_all(&audio_format.to_le_bytes())?;
-    w.write_all(&channels.to_le_bytes())?;
-    w.write_all(&sample_rate.to_le_bytes())?;
-    w.write_all(&byte_rate.to_le_bytes())?;
-    w.write_all(&block_align.to_le_bytes())?;
-    w.write_all(&bits_per_sample.to_le_bytes())?;
-    w.write_all(b"data")?;
-    w.write_all(&data_bytes.to_le_bytes())?;
-    Ok(())
-}
-
 #[cfg(windows)]
 fn run_wasapi_loopback(
     wav_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
+    pause: PauseGate,
     ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<PathBuf, String> {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
         IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -146,9 +120,8 @@ fn run_wasapi_loopback(
         }
         let _com = ComGuard;
 
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| format!("MMDeviceEnumerator: {}", e))?;
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|e| format!("MMDeviceEnumerator: {}", e))?;
 
         let device = enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
@@ -168,17 +141,26 @@ fn run_wasapi_loopback(
         let bits_per_sample = wfx.wBitsPerSample;
         let block_align = wfx.nBlockAlign as usize;
 
-        let wav_format_tag = if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+        let kind = if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
             let ext = *(mix_ptr as *const WAVEFORMATEXTENSIBLE);
             if ext.SubFormat.data1 == SUBTYPE_FLOAT_DATA1 {
-                WAVE_FORMAT_IEEE_FLOAT
+                SampleKind::F32
+            } else if bits_per_sample == 16 {
+                SampleKind::I16
             } else {
-                WAVE_FORMAT_PCM
+                SampleKind::I32
             }
         } else if wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-            WAVE_FORMAT_IEEE_FLOAT
+            SampleKind::F32
+        } else if bits_per_sample == 16 || wfx.wFormatTag == WAVE_FORMAT_PCM && bits_per_sample == 16 {
+            SampleKind::I16
         } else {
-            WAVE_FORMAT_PCM
+            SampleKind::I32
+        };
+        let format = PcmFormat {
+            sample_rate,
+            channels,
+            kind,
         };
 
         let silent_render: Option<IAudioClient> = device
@@ -228,10 +210,7 @@ fn run_wasapi_loopback(
             .GetService()
             .map_err(|e| format!("GetService IAudioCaptureClient: {}", e))?;
 
-        let file = File::create(&wav_path).map_err(|e| format!("create wav: {}", e))?;
-        let mut writer = BufWriter::new(file);
-        write_wav_header(&mut writer, wav_format_tag, channels, sample_rate, bits_per_sample, 0)
-            .map_err(|e| format!("wav header: {}", e))?;
+        let mut sink = WavSink::create(&wav_path).map_err(|e| format!("create wav: {}", e))?;
 
         if let Err(e) = audio_client.Start() {
             if let Some(rc) = &silent_render {
@@ -243,9 +222,6 @@ fn run_wasapi_loopback(
         }
 
         let _ = ready_tx.send(Ok(()));
-
-        let mut total_bytes: u64 = 0;
-        let silence_buf = vec![0u8; 4096 * block_align.max(4)];
 
         while !stop_flag.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(10));
@@ -267,19 +243,21 @@ fn run_wasapi_loopback(
                     break;
                 }
                 let byte_len = (num_frames as usize) * block_align;
-                if byte_len > 0 {
-                    if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
-                        let mut rem = byte_len;
-                        while rem > 0 {
-                            let chunk = rem.min(silence_buf.len());
-                            let _ = writer.write_all(&silence_buf[..chunk]);
-                            rem -= chunk;
-                        }
+                if crate::pause_gate::gated_frame_count(pause.is_paused(), num_frames) > 0
+                    && byte_len > 0
+                {
+                    let packet = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                        || data_ptr.is_null()
+                    {
+                        vec![0u8; byte_len]
                     } else {
-                        let slice = std::slice::from_raw_parts(data_ptr, byte_len);
-                        let _ = writer.write_all(slice);
+                        std::slice::from_raw_parts(data_ptr, byte_len).to_vec()
+                    };
+                    let gated = crate::pause_gate::gate_audio_packet(&pause, &packet);
+                    if !gated.is_empty() {
+                        let converted = packet_to_recorder_f32(gated, format);
+                        let _ = sink.write_f32_stereo(&converted);
                     }
-                    total_bytes += byte_len as u64;
                 }
                 let _ = capture_client.ReleaseBuffer(num_frames);
             }
@@ -289,27 +267,15 @@ fn run_wasapi_loopback(
         if let Some(rc) = &silent_render {
             let _ = rc.Stop();
         }
-        let _ = writer.flush();
-        if let Ok(mut file) = writer.into_inner() {
-            let data_u32 = total_bytes.min(u32::MAX as u64) as u32;
-            let _ = file.seek(SeekFrom::Start(0));
-            let _ = write_wav_header(
-                &mut file,
-                wav_format_tag,
-                channels,
-                sample_rate,
-                bits_per_sample,
-                data_u32,
-            );
-            let _ = file.flush();
-        }
-        Ok(wav_path)
+        sink.finish().map_err(|e| format!("wav finish: {e}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_pcm::write_wav_header;
+    use crate::pause_gate::{gate_audio_packet, gated_frame_count};
 
     #[test]
     fn wav_header_is_44_bytes_with_riff_and_data() {
@@ -320,5 +286,18 @@ mod tests {
         assert_eq!(&buf[8..12], b"WAVE");
         assert_eq!(&buf[36..40], b"data");
         assert_eq!(u32::from_le_bytes(buf[40..44].try_into().unwrap()), 1024);
+    }
+
+    #[test]
+    fn loopback_pause_gate_drops_samples_without_losing_lockstep() {
+        let gate = PauseGate::new();
+        let packet = vec![0u8; 480 * 4];
+        assert_eq!(gate_audio_packet(&gate, &packet).len(), packet.len());
+        gate.pause();
+        assert!(gate_audio_packet(&gate, &packet).is_empty());
+        assert_eq!(gated_frame_count(true, 480), 0);
+        gate.resume();
+        assert_eq!(gated_frame_count(false, 480), 480);
+        assert_eq!(gate_audio_packet(&gate, &packet).len(), packet.len());
     }
 }

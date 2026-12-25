@@ -152,7 +152,9 @@ impl RecKitApp {
         } else {
             log.push("Global hotkeys unavailable (already claimed by another app).".to_string());
         }
+        let probed = capture::probe_capture_backend(settings.capture_mode == CaptureMode::Window);
         log.push(format!("Active encoder: {}", encoder_choice.label));
+        log.push(format!("Capture backend: {}", probed.display_label()));
 
         Self {
             settings,
@@ -186,6 +188,11 @@ impl RecKitApp {
             snapshot_busy: false,
             confirm_delete: None,
         }
+    }
+
+    fn refresh_encoder_label(&mut self) {
+        let choice = encode::resolve_runtime_encoder(&self.settings);
+        self.encoder_label = choice.label;
     }
 
     fn log_line(&mut self, msg: impl Into<String>) {
@@ -326,13 +333,14 @@ impl RecKitApp {
     /// Shrink the viewer to the zoomed camera frame if it no longer fits.
     fn clamp_camera_view_to_zoom(&mut self) {
         self.settings.normalize_camera_view();
+        let (src_w, src_h) = camera::parse_camera_resolution(&self.settings.camera_resolution).unwrap_or((640, 480));
         let (cw, ch) = camera::clamp_viewer_size(
             self.settings.camera_view_shape,
             self.settings.camera_width as i32,
             self.settings.camera_height as i32,
             self.settings.camera_zoom,
-            640,
-            480,
+            src_w,
+            src_h,
         );
         self.settings.camera_width = cw as u32;
         self.settings.camera_height = ch as u32;
@@ -371,13 +379,14 @@ impl RecKitApp {
         };
 
         self.settings.normalize_camera_view();
+        let (src_w, src_h) = camera::parse_camera_resolution(&self.settings.camera_resolution).unwrap_or((640, 480));
         let (cw, ch) = camera::clamp_viewer_size(
             self.settings.camera_view_shape,
             self.settings.camera_width as i32,
             self.settings.camera_height as i32,
             self.settings.camera_zoom,
-            640,
-            480,
+            src_w,
+            src_h,
         );
         if (cw, ch) != (self.settings.camera_width as i32, self.settings.camera_height as i32) {
             self.settings.camera_width = cw as u32;
@@ -396,7 +405,7 @@ impl RecKitApp {
 
         // If already running with same device, update live without restarting ffmpeg
         if let Some(existing) = self.camera_preview.as_ref() {
-            if existing.device() == dev {
+            if existing.device() == dev && existing.resolution() == self.settings.camera_resolution {
                 existing.update_style(
                     cw,
                     ch,
@@ -443,6 +452,7 @@ impl RecKitApp {
             self.settings.camera_remove_background,
             self.settings.camera_bg_tolerance,
             self.settings.camera_bg_edge_smoothing,
+            &self.settings.camera_resolution,
         ) {
             Ok(h) => {
                 h.set_zoom(self.settings.camera_zoom);
@@ -883,7 +893,7 @@ impl eframe::App for RecKitApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.heading(RichText::new("RecKit").color(ACCENT));
-                ui.label(RichText::new("Rust v0.3.0").weak().small());
+                ui.label(RichText::new("Rust v0.4.0").weak().small());
                 ui.separator();
                 for t in Tab::all() {
                     let selected = self.tab == t;
@@ -1267,7 +1277,7 @@ impl RecKitApp {
         if ui.checkbox(&mut self.settings.system_sound, "System sound (WASAPI Loopback — desktop audio)").changed() {
             self.dirty = true;
         }
-        if ui.checkbox(&mut self.settings.microphone, "Microphone (DirectShow)").changed() {
+        if ui.checkbox(&mut self.settings.microphone, "Microphone (WASAPI)").changed() {
             self.dirty = true;
         }
         if self.settings.microphone {
@@ -1329,27 +1339,41 @@ impl RecKitApp {
             });
         if self.settings.container != prev_container {
             self.dirty = true;
+            self.refresh_encoder_label();
         }
 
-        let prev_vcodec = self.settings.video_codec;
-        ComboBox::from_label("Video codec")
-            .selected_text(self.settings.video_codec.as_str())
-            .show_ui(ui, |ui| {
-                for c in VideoCodec::all() {
-                    ui.selectable_value(&mut self.settings.video_codec, c, c.as_str());
-                }
-            });
-        if self.settings.video_codec != prev_vcodec {
-            self.dirty = true;
+        if self.settings.container == Container::Gif {
+            ui.label(
+                RichText::new("GIF export uses a two-pass palette; video codec and CRF do not apply.")
+                    .color(Color32::from_rgb(0xD0, 0xD4, 0xDC)),
+            );
+        } else {
+            let prev_vcodec = self.settings.video_codec;
+            ComboBox::from_label("Video codec")
+                .selected_text(self.settings.video_codec.as_str())
+                .show_ui(ui, |ui| {
+                    for c in VideoCodec::all() {
+                        ui.selectable_value(&mut self.settings.video_codec, c, c.as_str());
+                    }
+                });
+            if self.settings.video_codec != prev_vcodec {
+                self.dirty = true;
+                self.refresh_encoder_label();
+            }
         }
 
         ui.label(format!("Active encoder: {}", self.encoder_label));
 
-        if matches!(self.settings.video_codec, VideoCodec::X264 | VideoCodec::Hevc)
-            && self.settings.container != Container::Gif
+        if self.settings.container != Container::Gif
+            && matches!(self.settings.video_codec, VideoCodec::X264 | VideoCodec::Hevc)
         {
             let prev_preset = self.settings.x264_preset.clone();
-            ComboBox::from_label("x264 preset")
+            let preset_label = if self.settings.video_codec == VideoCodec::Hevc {
+                "Encoder preset"
+            } else {
+                "x264 preset"
+            };
+            ComboBox::from_label(preset_label)
                 .selected_text(&self.settings.x264_preset)
                 .show_ui(ui, |ui| {
                     for p in X264_PRESETS {
@@ -1364,7 +1388,9 @@ impl RecKitApp {
         if ui.add(Slider::new(&mut self.settings.fps, 5..=60).text("Frames per second (FPS)")).changed() {
             self.dirty = true;
         }
-        if ui.add(Slider::new(&mut self.settings.x264_crf, 0..=51).text("Quality (CRF — lower is sharper)")).changed() {
+        if self.settings.container != Container::Gif
+            && ui.add(Slider::new(&mut self.settings.x264_crf, 0..=51).text("Quality (CRF — lower is sharper)")).changed()
+        {
             self.dirty = true;
         }
 
@@ -1423,6 +1449,24 @@ impl RecKitApp {
         });
 
         ui.horizontal(|ui| {
+            let prev_res = self.settings.camera_resolution.clone();
+            ComboBox::from_label("Resolution")
+                .selected_text(&self.settings.camera_resolution)
+                .show_ui(ui, |ui| {
+                    for r in camera::CAMERA_RESOLUTIONS {
+                        ui.selectable_value(&mut self.settings.camera_resolution, r.to_string(), *r);
+                    }
+                });
+            if self.settings.camera_resolution != prev_res {
+                self.dirty = true;
+                if let Some(cam) = self.camera_preview.as_ref() {
+                    cam.clear_background();
+                }
+                self.sync_camera_preview(false);
+            }
+        });
+
+        ui.horizontal(|ui| {
             let prev_corner = self.settings.camera_corner;
             ComboBox::from_label("Corner position")
                 .selected_text(self.settings.camera_corner.as_str())
@@ -1466,11 +1510,12 @@ impl RecKitApp {
             self.sync_camera_preview(false);
         }
 
+        let (src_w, src_h) = camera::parse_camera_resolution(&self.settings.camera_resolution).unwrap_or((640, 480));
         let (max_w, max_h) = camera::max_viewer_size(
             self.settings.camera_view_shape,
             self.settings.camera_zoom,
-            640,
-            480,
+            src_w,
+            src_h,
         );
         let range_w = CAMERA_VIEW_MIN..=(max_w as u32).max(CAMERA_VIEW_MIN);
         let range_h = CAMERA_VIEW_MIN..=(max_h as u32).max(CAMERA_VIEW_MIN);
@@ -1888,6 +1933,7 @@ impl RecKitApp {
             }
         ));
         ui.label(format!("Active encoder: {}", self.encoder_label));
+        ui.label(format!("Capture backend: {}", capture::active_backend_label()));
         ui.label(format!("Monitors ({}):", self.monitors.len()));
         for m in &self.monitors {
             ui.label(format!("  • {}", monitor_label(m)));
@@ -1909,7 +1955,14 @@ impl RecKitApp {
                 self.refresh_monitors();
                 self.refresh_windows();
                 self.refresh_devices();
-                self.log_line("Hardware diagnostics refreshed.");
+                self.refresh_encoder_label();
+                let probed = capture::probe_capture_backend(
+                    self.settings.capture_mode == crate::settings::CaptureMode::Window,
+                );
+                self.log_line(format!(
+                    "Hardware diagnostics refreshed. Capture backend: {}",
+                    probed.display_label()
+                ));
             }
             if ui.button("Clear Log").clicked() {
                 self.log.clear();
